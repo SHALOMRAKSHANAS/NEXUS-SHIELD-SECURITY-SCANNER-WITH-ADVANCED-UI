@@ -1,0 +1,196 @@
+import sqlite3
+import requests
+import os
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+
+app = Flask(__name__)
+# Explicitly allow the frontend origin for stable connectivity
+CORS(app, resources={r"/*": {"origins": ["http://localhost:3000", "http://127.0.0.1:3000"]}}, supports_credentials=True)
+
+# Absolute path to database to avoid path confusion
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_FILE = os.path.join(BASE_DIR, "scanner.db")
+
+def init_db():
+    print(f"[*] Initializing database at: {DB_FILE}")
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS scans(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        url TEXT,
+        vulnerability TEXT,
+        severity TEXT
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS users(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE,
+        password TEXT,
+        email TEXT
+    )
+    """)
+    conn.commit()
+    conn.close()
+
+def scan_website(url):
+    print(f"[*] Initiating scan for: {url}")
+    vulnerabilities = []
+    score = 100
+
+    # Auto-prepend http:// if missing to prevent MissingSchema error
+    if not url.startswith("http://") and not url.startswith("https://"):
+        print(f"[!] Prepending http:// to {url}")
+        url = "http://" + url
+
+    try:
+        response = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=5
+        )
+        headers = {k.lower(): v for k, v in response.headers.items()}
+        
+        if "content-security-policy" not in headers:
+            vulnerabilities.append(("Missing Content Security Policy", "Medium"))
+            score -= 15
+        if "x-frame-options" not in headers:
+            vulnerabilities.append(("Clickjacking Protection Missing", "Medium"))
+            score -= 15
+        if "strict-transport-security" not in headers:
+            vulnerabilities.append(("HSTS Header Missing", "Low"))
+            score -= 10
+        if "server" in headers:
+            vulnerabilities.append(("Server Information Disclosure", "Low"))
+            score -= 5
+        if "x-xss-protection" not in headers:
+            vulnerabilities.append(("XSS Protection Header Missing", "Low"))
+            score -= 10
+        if "x-content-type-options" not in headers:
+            vulnerabilities.append(("MIME Sniffing Protection Missing", "Low"))
+            score -= 10
+    except Exception as e:
+        print(f"[X] Scan failed: {str(e)}")
+        vulnerabilities.append((f"Website unreachable: {str(e)[:50]}...", "High"))
+        score = 0
+
+    return vulnerabilities, score
+
+@app.route("/scan", methods=["POST"])
+def scan():
+    data = request.json
+    if not data or "url" not in data:
+        return jsonify({"error": "URL required"}), 400
+
+    url = data["url"]
+    results, score = scan_website(url)
+
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    for vuln, severity in results:
+        cursor.execute(
+            "INSERT INTO scans(url,vulnerability,severity) VALUES(?,?,?)",
+            (url, vuln, severity)
+        )
+    conn.commit()
+    conn.close()
+
+    return jsonify({
+        "url": url,
+        "score": score,
+        "vulnerabilities": results
+    })
+
+@app.route("/register", methods=["POST"])
+def register():
+    data = request.json
+    print(f"[*] Registration attempt: {data.get('username') if data else 'None'}")
+    if not data or "username" not in data or "password" not in data:
+        return jsonify({"error": "Username and password required"}), 400
+
+    username = data["username"]
+    password = data["password"]
+    email = data.get("email", "")
+
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "INSERT INTO users(username,password,email) VALUES(?,?,?)",
+            (username, password, email)
+        )
+        conn.commit()
+        print(f"[+] User registered: {username}")
+        return jsonify({"message": "User registered successfully"}), 201
+    except sqlite3.IntegrityError:
+        print(f"[!] Registration failed: Username {username} exists")
+        return jsonify({"error": "Username already exists"}), 400
+    finally:
+        conn.close()
+
+@app.route("/login", methods=["POST"])
+def login():
+    data = request.json
+    print(f"[*] Login attempt: {data.get('username') if data else 'None'}")
+    if not data or "username" not in data or "password" not in data:
+        return jsonify({"error": "Username and password required"}), 400
+
+    username = data["username"]
+    password = data["password"]
+
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    user = cursor.execute(
+        "SELECT * FROM users WHERE username=? AND password=?",
+        (username, password)
+    ).fetchone()
+    conn.close()
+
+    if user:
+        print(f"[+] Login successful: {username}")
+        return jsonify({
+            "message": "Login successful",
+            "user": {"id": user[0], "username": user[1]}
+        })
+    else:
+        print(f"[!] Login failed: Invalid credentials for {username}")
+        return jsonify({"error": "Invalid credentials"}), 401
+
+@app.route("/results", methods=["GET"])
+def results():
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    rows = cursor.execute("SELECT * FROM scans").fetchall()
+    conn.close()
+    data = []
+    for r in rows:
+        data.append({
+            "id": r[0],
+            "url": r[1],
+            "vulnerability": r[2],
+            "severity": r[3]
+        })
+    return jsonify(data)
+
+@app.route("/test")
+def test():
+    vulnerabilities, score = scan_website("https://google.com")
+    return jsonify({
+        "score": score,
+        "vulnerabilities": vulnerabilities
+    })
+
+@app.route("/")
+def home():
+    return jsonify({
+        "message": "Nexus Shield API Alpha v1",
+        "status": "Ready",
+        "db": DB_FILE
+    })
+
+if __name__ == "__main__":
+    init_db()
+    # Explicitly bind to 0.0.0.0 for development stability
+    app.run(debug=True, host="0.0.0.0", port=5000)
